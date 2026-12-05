@@ -1,11 +1,9 @@
 import sys
-import serial
-import serial.tools.list_ports
 from PySide6.QtWidgets import QApplication, QMainWindow
 from PySide6.QtUiTools import QUiLoader
 from PySide6.QtCore import QFile, QTimer
 from database import LightingDatabase
-
+from serial_handler import ArduinoSerialHandler
 
 class StreetLightingApp(QMainWindow):
     def __init__(self):
@@ -22,15 +20,8 @@ class StreetLightingApp(QMainWindow):
         self.setStyleSheet(self.ui.styleSheet())
         self.resize(self.ui.size())
 
-        # Создаём БД и заполняем её случайными числами через random
         self.db = LightingDatabase("lighting.db")
-        self.db.fill_random_data(25)
-        self.db_records = self.db.get_all_logs()
-        self.current_index = 0
-
-        self.serial_port = None
-        self.is_connected = False
-        self.seconds_left = 0
+        self.arduino = ArduinoSerialHandler(baudrate=9600)
 
         self.update_ports()
 
@@ -40,101 +31,78 @@ class StreetLightingApp(QMainWindow):
         self.ui.btnOn.clicked.connect(lambda: self.set_manual_brightness(100))
         self.ui.btnOff.clicked.connect(lambda: self.set_manual_brightness(0))
         self.ui.sliderBrightness.valueChanged.connect(self.set_manual_brightness)
+        self.ui.spinDelay.valueChanged.connect(self.send_delay_to_arduino)
 
-        # Таймер чтения случайных данных из БД каждые 3 секунды
         self.sensor_timer = QTimer(self)
-        self.sensor_timer.timeout.connect(self.read_next_db_record)
-
-        # Таймер обратного отсчёта (15 секунд после пропажи движения)
-        self.delay_timer = QTimer(self)
-        self.delay_timer.timeout.connect(self.process_delay_timer)
-        self.delay_timer.start(1000)
+        self.sensor_timer.timeout.connect(self.read_from_arduino)
 
     def update_ports(self):
         self.ui.comboPort.clear()
-        self.ui.comboPort.addItem("База данных SQLite (Случайные данные)")
-        for port in serial.tools.list_ports.comports():
-            self.ui.comboPort.addItem(port.device)
+        for port in self.arduino.get_available_ports():
+            self.ui.comboPort.addItem(port)
 
     def toggle_connection(self):
-        if not self.is_connected:
+        if not self.arduino.is_connected:
             selected = self.ui.comboPort.currentText()
-            if "База данных" in selected:
-                self.db.fill_random_data(25)
-                self.db_records = self.db.get_all_logs()
-                self.current_index = 0
-                self.is_connected = True
+            try:
+                self.arduino.connect(selected)
                 self.ui.btnConnect.setText("Отключить")
-                print("Загружены случайные записи из БД:", len(self.db_records))
-                self.read_next_db_record()
-                self.sensor_timer.start(3000)
-            else:
-                try:
-                    self.serial_port = serial.Serial(selected, 9600, timeout=1)
-                    self.is_connected = True
-                    self.ui.btnConnect.setText("Отключить")
-                except Exception as e:
-                    print(f"Ошибка подключения: {e}")
+                QTimer.singleShot(2000, self.sync_arduino_settings)
+                self.sensor_timer.start(500)
+            except Exception as e:
+                self.ui.lblMotion.setText(f"Ошибка порта: {e}")
         else:
             self.sensor_timer.stop()
-            if self.serial_port and self.serial_port.is_open:
-                self.serial_port.close()
-            self.is_connected = False
+            self.arduino.disconnect()
             self.ui.btnConnect.setText("Подключить")
             self.ui.lblMotion.setText("Система остановлена")
 
-    def read_next_db_record(self):
-        if not self.db_records:
-            return
-        if self.current_index >= len(self.db_records):
-            self.current_index = 0
+    def sync_arduino_settings(self):
+        self.change_mode()
+        self.send_delay_to_arduino(self.ui.spinDelay.value())
 
-        rec_id, timestamp, light_level, motion, _, mode_name = self.db_records[self.current_index]
-        self.current_index += 1
-        print(f"[БД #{rec_id} | {timestamp}] Свет: {light_level}%, Движение: {motion}")
+    def send_delay_to_arduino(self, value):
+        self.arduino.send_command(f"DELAY:{value}")
 
-        self.ui.progressLight.setValue(light_level)
+    def read_from_arduino(self):
+        try:
+            data = self.arduino.read_sensor_data()
+            if data:
+                light_level, motion, brightness = data
 
-        if self.ui.radioManual.isChecked():
-            return
+                self.ui.progressLight.setValue(light_level)
+                self.ui.progressBrightness.setValue(brightness)
 
-        if light_level > 60:
-            self.seconds_left = 0
-            self.ui.lblMotion.setText("Светло (датчик движения не активен)")
-            self.ui.progressBrightness.setValue(0)
-        else:
-            if motion == 1:
-                self.seconds_left = 0
-                self.ui.lblMotion.setText("Движение обнаружено!")
-                self.ui.progressBrightness.setValue(100)
-            else:
-                if self.ui.progressBrightness.value() == 100 and self.seconds_left == 0:
-                    self.seconds_left = self.ui.spinDelay.value()
-                elif self.seconds_left == 0:
-                    self.ui.lblMotion.setText("Движения нет (дежурный режим)")
-                    self.ui.progressBrightness.setValue(20)
+                if self.ui.radioManual.isChecked():
+                    self.ui.lblMotion.setText(f"Ручной режим (яркость {brightness}%)")
+                elif light_level > 75:
+                    self.ui.lblMotion.setText("Светло (освещение выключено)")
+                elif motion == 1:
+                    self.ui.lblMotion.setText("Движение обнаружено! (100%)")
+                elif brightness == 100:
+                    self.ui.lblMotion.setText("Движение пропало (идёт задержка...)")
+                else:
+                    self.ui.lblMotion.setText("Движения нет (дежурные 20%)")
 
-    def process_delay_timer(self):
-        if self.is_connected and self.ui.radioAuto.isChecked() and self.seconds_left > 0:
-            self.seconds_left -= 1
-            if self.seconds_left > 0:
-                self.ui.lblMotion.setText(f"Нет движения (снижение через {self.seconds_left} с)")
-            else:
-                self.ui.lblMotion.setText("Движения нет (дежурный режим)")
-                self.ui.progressBrightness.setValue(20)
+                mode_id = 2 if self.ui.radioManual.isChecked() else 1
+                self.db.add_new_record(light_level, motion, brightness, mode_id)
+        except Exception as e:
+            print(f"Ошибка чтения COM-порта: {e}")
 
     def change_mode(self):
         is_manual = self.ui.radioManual.isChecked()
         self.ui.groupManual.setEnabled(is_manual)
-        if not is_manual:
-            self.seconds_left = 0
+        if is_manual:
+            self.arduino.send_command("MODE:MANUAL")
+            self.arduino.send_command(f"BRIGHT:{self.ui.sliderBrightness.value()}")
+        else:
+            self.arduino.send_command("MODE:AUTO")
 
     def set_manual_brightness(self, value):
         if self.ui.radioManual.isChecked():
             self.ui.sliderBrightness.setValue(value)
             self.ui.progressBrightness.setValue(value)
-            self.db.add_new_record(self.ui.progressLight.value(), 0, value, mode_id=2)
-
+            self.arduino.send_command(f"BRIGHT:{value}")
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
